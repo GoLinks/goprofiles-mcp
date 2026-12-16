@@ -91,6 +91,18 @@ class CreateBravoResponse(BaseModel):
     scheduled: bool = False
 
 
+class Recipient(BaseModel):
+    """Who a uid is, as shown to the user and checked again at send time.
+
+    The display name alone cannot identify the recipient: anyone can set theirs
+    to match a colleague's. Username and email are what tell them apart.
+    """
+
+    name: str = "Unknown"
+    username: str = "Unknown"
+    email: str = "Unknown"
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -335,8 +347,8 @@ def _filters_summary(
     return "; ".join(parts)
 
 
-async def _recipient_name(uid: int, authorization: str) -> str | None:
-    """Confirm a uid exists and return a display name, or None if it doesn't.
+async def _recipient(uid: int, authorization: str) -> Recipient | None:
+    """Confirm a uid exists and return who it is, or None if it doesn't.
 
     Same two-layer check get_profile uses: /users.php 404s via LookupError, but
     it can also answer 200 with a body that carries no uid.
@@ -363,10 +375,15 @@ async def _recipient_name(uid: int, authorization: str) -> str | None:
     if not isinstance(raw, dict) or not raw.get("uid"):
         return None
 
-    first = str(raw.get("first_name") or "").strip()
-    last = str(raw.get("last_name") or "").strip()
-    return (
-        f"{first} {last}".strip() or str(raw.get("username") or "").strip() or "Unknown"
+    # Collapsed so a name with embedded line breaks cannot forge the Username or
+    # Email line beneath it in the preview.
+    first = " ".join(str(raw.get("first_name") or "").split())
+    last = " ".join(str(raw.get("last_name") or "").split())
+    username = str(raw.get("username") or "").strip()
+    return Recipient(
+        name=f"{first} {last}".strip() or username or "Unknown",
+        username=username or "Unknown",
+        email=str(raw.get("email") or "").strip() or "Unknown",
     )
 
 
@@ -802,8 +819,9 @@ async def preview_bravo(
     user. Do not ask how many points they want; leave points out unless they
     bring it up themselves.
 
-    Then show the user the To / Badge / Points / Message from the result and wait
-    for them to explicitly approve it. Only after that, call create_bravo.
+    Then show the user the To / Username / Email / Badge / Points / Message from
+    the result and wait for them to explicitly approve it. Only after that, call
+    create_bravo.
 
     Read-only. Requires bravos:read and profiles:read scopes.
     """
@@ -827,7 +845,7 @@ async def preview_bravo(
             "results. Do not reuse bids from other chats, memory, or examples."
         )
 
-    recipient = await _recipient_name(receiver_uid, authorization)
+    recipient = await _recipient(receiver_uid, authorization)
     if recipient is None:
         return (
             "No preview — no person found with that uid. Confirm the recipient "
@@ -850,9 +868,13 @@ async def preview_bravo(
             "comment": comment,
             "points": awarded,
             "send_at": when,
+            "recipient_username": recipient.username,
+            "recipient_email": recipient.email,
         },
         confirm_args={
-            "recipient_name": recipient,
+            "recipient_name": recipient.name,
+            "recipient_username": recipient.username,
+            "recipient_email": recipient.email,
             "badge_name": badge.name,
             "comment": comment,
             # Both of these are in confirm_args so they appear in the host's
@@ -879,7 +901,9 @@ async def preview_bravo(
 
     return (
         "Bravo previewed — NOT sent.\n\n"
-        f"To:      {recipient}\n"
+        f"To:      {recipient.name}\n"
+        f"Username: {recipient.username}\n"
+        f"Email:   {recipient.email}\n"
         f"Badge:   {badge.name}\n"
         f"Points:  {_points_line(awarded)}\n"
         f"Sends:   {_send_at_line(when)}\n"
@@ -891,10 +915,13 @@ async def preview_bravo(
         + "Message:\n"
         f"{comment}\n"
         f"{caveats}\n"
-        "NEXT STEP — show the user the To / Badge / Points / Sends / Message above "
-        "and ask them to confirm. Do not call create_bravo until they explicitly "
-        "say to send it. When they do, call create_bravo with recipient_name, "
-        "badge_name, comment, points, and send_at copied exactly from this preview "
+        "NEXT STEP — show the user the To / Username / Email / Badge / Points / "
+        "Sends / Message above and ask them to confirm. The username and email "
+        "are what tell apart two people with the same name, so always show them. "
+        "Do not call create_bravo until they explicitly say to send it. When they "
+        "do, call create_bravo with recipient_name, recipient_username, "
+        "recipient_email, badge_name, comment, points, and send_at copied exactly "
+        "from this preview "
         "— including points and send_at when they are set, or the send will be "
         "refused. create_bravo takes no uid, bid, or token; it sends the Bravo "
         "previewed here."
@@ -933,6 +960,30 @@ async def create_bravo(
             ),
             min_length=1,
             max_length=850,
+        ),
+    ],
+    recipient_username: Annotated[
+        str,
+        Field(
+            description=(
+                "The recipient's username exactly as it appeared in the "
+                "preview_bravo result ('Username:'). Copy it verbatim — shown to "
+                "the user when they approve the send, and checked against the "
+                "preview and the recipient's current profile."
+            ),
+            min_length=1,
+        ),
+    ],
+    recipient_email: Annotated[
+        str,
+        Field(
+            description=(
+                "The recipient's email exactly as it appeared in the "
+                "preview_bravo result ('Email:'). Copy it verbatim — shown to the "
+                "user when they approve the send, and checked against the "
+                "preview and the recipient's current profile."
+            ),
+            min_length=1,
         ),
     ],
     points: Annotated[
@@ -995,6 +1046,8 @@ async def create_bravo(
         tool=_TOOL,
         confirm_args={
             "recipient_name": recipient_name,
+            "recipient_username": recipient_username,
+            "recipient_email": recipient_email,
             "badge_name": badge_name,
             "comment": comment.strip(),
             "points": awarded,
@@ -1003,6 +1056,8 @@ async def create_bravo(
         summary=(
             ("Schedule this Bravo?" if when else "Send this Bravo?") + "\n\n"
             f"To: {recipient_name}\n"
+            f"Username: {recipient_username}\n"
+            f"Email: {recipient_email}\n"
             f"Badge: {badge_name}\n"
             f"Points: {_points_line(awarded)}\n"
             f"Sends: {_send_at_line(when)}\n"
@@ -1025,8 +1080,9 @@ async def create_bravo(
     if result.status is ClaimStatus.DRIFTED:
         return (
             "No Bravo sent — the recipient, badge, message, points, or send time "
-            "do not match the preview. Copy recipient_name, badge_name, comment, "
-            "points, and send_at verbatim from the preview_bravo result (points "
+            "do not match the preview. Copy recipient_name, recipient_username, "
+            "recipient_email, badge_name, comment, points, and send_at verbatim "
+            "from the preview_bravo result (points "
             "and send_at must be included whenever the preview showed them), or "
             "call preview_bravo again if the user wants different content. The "
             "preview is still valid."
@@ -1046,10 +1102,22 @@ async def create_bravo(
     # Everything below comes from the staged payload, never from the arguments.
     sending = result.payload or {}
 
-    if await _recipient_name(sending["receiver_uid"], authorization) is None:
+    current = await _recipient(sending["receiver_uid"], authorization)
+    if current is None:
         return (
             "No Bravo sent — that person no longer exists in GoProfiles. Confirm "
             "the recipient with search_people and preview a new Bravo."
+        )
+    # The approval named a username and email, not just a uid. If the staged uid
+    # no longer carries them, it is not the person the user approved.
+    if (current.username, current.email) != (
+        sending["recipient_username"],
+        sending["recipient_email"],
+    ):
+        return (
+            "No Bravo sent — the recipient's username or email changed after the "
+            "preview, so this may no longer be the person the user approved. "
+            "Confirm the recipient with search_people and preview a new Bravo."
         )
 
     sending_points = int(sending.get("points") or 0)
@@ -1119,7 +1187,7 @@ async def create_bravo(
     lines = [
         data.message.strip() or default,
         f"Badge:      {badge_name}",
-        f"To:         {recipient_name}",
+        f"To:         {recipient_name} ({sending['recipient_username']})",
     ]
     if sending_points > 0:
         lines.append(f"Points:     {sending_points}")
