@@ -77,6 +77,7 @@ class Attendee(BaseModel):
     # Backs the default description's profile link. Real accounts always have
     # one; empty is only a defensive fallback.
     username: str = ""
+    email: str = ""
 
 
 class ProviderProbe(BaseModel):
@@ -326,20 +327,20 @@ async def _attendee(uid: int, authorization: str, *, tool: str) -> Attendee | No
     if not isinstance(raw, dict) or not raw.get("uid"):
         return None
 
-    first = str(raw.get("first_name") or "").strip()
-    last = str(raw.get("last_name") or "").strip()
+    # Collapsed, not just stripped: an embedded newline in a self-edited name
+    # could otherwise forge an extra "Username:" line in the preview.
+    first = " ".join(str(raw.get("first_name") or "").split())
+    last = " ".join(str(raw.get("last_name") or "").split())
+    username = " ".join(str(raw.get("username") or "").split())
     timezone = raw.get("timezone")
     return Attendee(
-        name=(
-            f"{first} {last}".strip()
-            or str(raw.get("username") or "").strip()
-            or "Unknown"
-        ),
+        name=f"{first} {last}".strip() or username or "Unknown",
         timezone=timezone if isinstance(timezone, str) and timezone.strip() else None,
         title=_optional(raw.get("title")),
         city=_optional(raw.get("city")),
         state=_optional(raw.get("state")),
-        username=str(raw.get("username") or "").strip(),
+        username=username,
+        email=str(raw.get("email") or "").strip(),
     )
 
 
@@ -751,6 +752,15 @@ async def preview_meeting(
             "No preview — no person found with that uid. Confirm the attendee "
             "with search_people and try again with the uid from its results."
         )
+    # Display names are self-editable and need not be unique, so the username
+    # is what the user approves to tell one account from another.
+    if not attendee.username:
+        return (
+            "No preview — that person's profile has no username, so the "
+            "attendee cannot be identified unambiguously. Tell the user to set "
+            "the meeting up in their calendar directly."
+        )
+    attendee_email = attendee.email or "Unknown"
 
     # Both providers are probed together: only one is enabled per workspace, and
     # which one is not knowable up front without a second round trip.
@@ -788,6 +798,7 @@ async def preview_meeting(
         # the API derives it from the access token.
         payload={
             "uid_to_meet": uid,
+            "attendee_username": attendee.username,
             "starting_time": epoch,
             "meeting_duration_min": duration_minutes,
             "title": title,
@@ -797,6 +808,8 @@ async def preview_meeting(
         },
         confirm_args={
             "attendee_name": attendee.name,
+            "attendee_username": attendee.username,
+            "attendee_email": attendee_email,
             # The resolved instant, not the string: two spellings of the same
             # moment agree, while a genuine change of time fails the diff.
             "starts_at": epoch,
@@ -809,6 +822,8 @@ async def preview_meeting(
     return (
         "Meeting previewed — NO invite created and nobody notified.\n\n"
         f"With:        {attendee.name}\n"
+        f"Username:    {attendee.username}\n"
+        f"Email:       {attendee_email}\n"
         f"When:        {_when_line(epoch, duration_minutes, zone)}\n"
         f"Duration:    {_duration_line(duration_minutes)}\n"
         f"Calendar:    {provider.label}\n"
@@ -817,11 +832,14 @@ async def preview_meeting(
         "Check the When line against what the user actually asked for. If the "
         "relative time ('about N hours from now') looks wrong, the UTC offset was "
         "wrong — ask them for their timezone and preview again.\n\n"
-        "NEXT STEP — show the user the With / When / Duration / Title / "
-        "Description above, relay the Conflicts line as it stands, and ask them to "
-        "confirm. Do not call schedule_meeting until they explicitly say to send "
-        "the invite. When they do, call schedule_meeting with attendee_name, "
-        "starts_at, duration_minutes, title, and description copied exactly from "
+        "NEXT STEP — show the user the With / Username / Email / When / Duration / "
+        "Title / Description above, relay the Conflicts line as it stands, and ask "
+        "them to confirm. Always show the Username and Email: two people can share "
+        "a display name, and those are what tell them apart. Do not call "
+        "schedule_meeting until they explicitly say to send the invite. When they "
+        "do, call schedule_meeting with attendee_name, attendee_username, "
+        "attendee_email, starts_at, duration_minutes, title, and description "
+        "copied exactly from "
         "this preview — starts_at must be the same value you passed here, or the "
         "invite will be refused. schedule_meeting takes no uid and no organizer: "
         "it creates the meeting previewed here, organized by the signed-in user."
@@ -837,6 +855,31 @@ async def schedule_meeting(
                 "preview_meeting result ('With:'). Copy it verbatim. This is "
                 "shown to the user when they approve the invite, and is checked "
                 "against the preview."
+            ),
+            min_length=1,
+        ),
+    ],
+    attendee_username: Annotated[
+        str,
+        Field(
+            description=(
+                "The attendee's username exactly as it appeared in the "
+                "preview_meeting result ('Username:'). Copy it verbatim — it is "
+                "what identifies the attendee when two people share a name, is "
+                "shown to the user when they approve the invite, and is checked "
+                "against the preview."
+            ),
+            min_length=1,
+        ),
+    ],
+    attendee_email: Annotated[
+        str,
+        Field(
+            description=(
+                "The attendee's email exactly as it appeared in the "
+                "preview_meeting result ('Email:'), including 'Unknown' if that "
+                "is what it showed. Copy it verbatim — shown to the user when "
+                "they approve the invite, and checked against the preview."
             ),
             min_length=1,
         ),
@@ -928,6 +971,8 @@ async def schedule_meeting(
         tool=_TOOL,
         confirm_args={
             "attendee_name": attendee_name,
+            "attendee_username": attendee_username,
+            "attendee_email": attendee_email,
             "starts_at": epoch,
             "duration_minutes": duration_minutes,
             "title": title,
@@ -936,6 +981,8 @@ async def schedule_meeting(
         summary=(
             "Send this calendar invite?\n\n"
             f"With: {attendee_name}\n"
+            f"Username: {attendee_username}\n"
+            f"Email: {attendee_email}\n"
             f"When: {_when_line(epoch, duration_minutes, zone)}\n"
             f"Duration: {_duration_line(duration_minutes)}\n"
             f"Title: {title}\n"
@@ -954,7 +1001,8 @@ async def schedule_meeting(
         return (
             "No invite created — the attendee, start time, duration, title, or "
             "invite body do not match the preview. Copy attendee_name, "
-            "starts_at, duration_minutes, title, and description verbatim from "
+            "attendee_username, attendee_email, starts_at, duration_minutes, "
+            "title, and description verbatim from "
             "the preview_meeting result, or call preview_meeting again if the "
             "user wants something different. The preview is still valid."
         )
@@ -974,10 +1022,17 @@ async def schedule_meeting(
     # Everything below comes from the staged payload, never from the arguments.
     sending = result.payload or {}
 
-    if await _attendee(sending["uid_to_meet"], authorization, tool=_TOOL) is None:
+    current = await _attendee(sending["uid_to_meet"], authorization, tool=_TOOL)
+    if current is None:
         return (
             "No invite created — that person no longer exists in GoProfiles. "
             "Confirm the attendee with search_people and preview a new meeting."
+        )
+    if current.username != sending["attendee_username"]:
+        return (
+            "No invite created — the attendee's username changed since the "
+            "preview, so it is no longer the account the user approved. Confirm "
+            "the attendee with search_people and preview a new meeting."
         )
 
     # Form-encoded, not JSON: these are read through getRequestParam, which
@@ -1019,6 +1074,7 @@ async def schedule_meeting(
     lines = [
         "Calendar invite created and sent.",
         f"With:      {attendee_name}",
+        f"Username:  {current.username}",
         f"When:      {_when_line(epoch, duration_minutes, zone)}",
         f"Duration:  {_duration_line(duration_minutes)}",
         f"Calendar:  {sending.get('provider') or 'Unknown'}",
