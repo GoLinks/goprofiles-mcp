@@ -22,6 +22,7 @@ from goprofiles_mcp.client import (
     get_authorization_header,
     http_client,
     raise_for_status,
+    single_line,
 )
 from goprofiles_mcp.confirmations import ClaimStatus, claim, stage
 
@@ -498,7 +499,9 @@ def _resolve_changes(changes: ProfileChanges, profile: EditableProfile) -> _Reso
 
         new = requested[param]
         if param == "location":
-            new = {k: (new.get(k) or "").strip() for k in ("city", "state", "country")}
+            new = {
+                k: single_line(new.get(k) or "") for k in ("city", "state", "country")
+            }
             if any(new.values()) and not new["country"]:
                 raise _Refusal(
                     "Include the country with the location — it is looked up on a "
@@ -510,7 +513,10 @@ def _resolve_changes(changes: ProfileChanges, profile: EditableProfile) -> _Reso
             lines.append(f"{label}: {old_text} → {new_text}")
             continue
 
-        new = new.strip()
+        # Only the bio is multi-line. Every other field is shown to colleagues as
+        # a single line (e.g. in the meeting invites others book with you), so a
+        # stored line break could add lines to text this user doesn't own.
+        new = new.strip() if param == "bio" else single_line(new)
         new_text = new or "(cleared)"
         old_text = _value_text(api_key, current)
         if param == "first_name" and not new:

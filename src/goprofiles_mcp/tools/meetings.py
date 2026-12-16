@@ -6,6 +6,7 @@ import asyncio
 import html
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Annotated, Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -18,6 +19,7 @@ from goprofiles_mcp.client import (
     get_authorization_header,
     http_client,
     raise_for_status,
+    single_line,
 )
 from goprofiles_mcp.confirmations import ClaimStatus, claim, stage
 from goprofiles_mcp.tools.availability import (
@@ -300,8 +302,7 @@ def _duration_line(minutes: int) -> str:
 def _optional(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
-    stripped = value.strip()
-    return stripped or None
+    return single_line(value) or None
 
 
 async def _attendee(uid: int, authorization: str, *, tool: str) -> Attendee | None:
@@ -326,20 +327,19 @@ async def _attendee(uid: int, authorization: str, *, tool: str) -> Attendee | No
     if not isinstance(raw, dict) or not raw.get("uid"):
         return None
 
-    first = str(raw.get("first_name") or "").strip()
-    last = str(raw.get("last_name") or "").strip()
+    # Every text field below is flattened to one line: they all come from the
+    # attendee's own profile and end up in an invite another person receives.
+    first = single_line(str(raw.get("first_name") or ""))
+    last = single_line(str(raw.get("last_name") or ""))
+    username = single_line(str(raw.get("username") or ""))
     timezone = raw.get("timezone")
     return Attendee(
-        name=(
-            f"{first} {last}".strip()
-            or str(raw.get("username") or "").strip()
-            or "Unknown"
-        ),
+        name=f"{first} {last}".strip() or username or "Unknown",
         timezone=timezone if isinstance(timezone, str) and timezone.strip() else None,
         title=_optional(raw.get("title")),
         city=_optional(raw.get("city")),
         state=_optional(raw.get("state")),
-        username=str(raw.get("username") or "").strip(),
+        username=username,
     )
 
 
@@ -377,7 +377,9 @@ def _location(city: str | None, state: str | None) -> str | None:
 
 
 def _profile_url(username: str) -> str:
-    return f"https://www.goprofiles.io/profile?username={username}"
+    # Fully percent-encoded so a username can only ever be the one query value —
+    # no '&', '#', or '/' of its own can add parameters or change the target.
+    return f"https://www.goprofiles.io/profile?username={quote(username, safe='')}"
 
 
 def _person_block(attendee: Attendee, *, line_break: str) -> str:
@@ -393,7 +395,9 @@ def _person_block(attendee: Attendee, *, line_break: str) -> str:
     (Outlook's body is sent as contentType=HTML; Google's natively supports a
     small subset), so an unescaped title or username lets a person's own
     profile inject markup into every invite anyone books with them — none of
-    which the organizer typed or approved.
+    which the organizer typed or approved. Escaping alone doesn't stop a field
+    from adding lines of its own, which is why _attendee has already flattened
+    each one to a single line.
     """
     name = html.escape(attendee.name)
     header = f"👤 {name}"
@@ -410,8 +414,7 @@ def _person_block(attendee: Attendee, *, line_break: str) -> str:
         # quote escaped so a crafted username can't close the attribute) and
         # as visible text (needs any markup neutralized) — same string, same
         # requirement either way.
-        username = html.escape(attendee.username)
-        url = _profile_url(username)
+        url = html.escape(_profile_url(attendee.username))
         lines.append(f'🔗 View profile: <a href="{url}">{url}</a>')
 
     return line_break.join(lines)
