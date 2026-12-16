@@ -19,7 +19,7 @@ from goprofiles_mcp.client import (
     http_client,
     raise_for_status,
 )
-from goprofiles_mcp.confirmations import ClaimStatus, claim, stage
+from goprofiles_mcp.confirmations import ClaimStatus, claim, one_line, stage
 from goprofiles_mcp.tools.availability import (
     CalendarEvent,
     CalendarResponse,
@@ -933,14 +933,15 @@ async def schedule_meeting(
             "title": title,
             "description": description,
         },
-        summary=(
+        # Time first, so no free text can sit above it.
+        summary=lambda staged: (
             "Send this calendar invite?\n\n"
-            f"With: {attendee_name}\n"
-            f"When: {_when_line(epoch, duration_minutes, zone)}\n"
-            f"Duration: {_duration_line(duration_minutes)}\n"
-            f"Title: {title}\n"
+            f"When: {_when_line(staged['starts_at'], staged['duration_minutes'], zone)}\n"
+            f"Duration: {_duration_line(staged['duration_minutes'])}\n"
+            f"With: {one_line(staged['attendee_name'])}\n"
+            f"Title: {one_line(staged['title'])}\n"
             "Creates a real event on both calendars and emails the invite.\n"
-            f"\n{description}"
+            f"\n{staged['description']}"
         ),
     )
 

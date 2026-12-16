@@ -23,7 +23,7 @@ from goprofiles_mcp.client import (
     http_client,
     raise_for_status,
 )
-from goprofiles_mcp.confirmations import ClaimStatus, claim, stage
+from goprofiles_mcp.confirmations import ClaimStatus, claim, one_line, stage
 
 _TOOL = "update_my_profile"
 _PATH = "/users.php"
@@ -375,27 +375,31 @@ def _format_profile(profile: EditableProfile) -> str:
 
 
 def _confirm_summary(confirm_args: dict[str, Any]) -> str:
-    """The approval prompt: the requested values, labelled like the preview."""
+    """The approval prompt: the requested values, labelled like the preview.
+
+    One line per value, so no value can push the ones after it out of view.
+    """
     lines = ["Save these changes to your GoProfiles profile?", ""]
     for param, value in confirm_args.items():
         if param == "custom_fields":
             for change in value:
-                lines.append(f"{change['name']}: {_custom_value_text(change['value'])}")
+                name = one_line(change["name"])
+                lines.append(f"{name}: {one_line(_custom_value_text(change['value']))}")
         elif param == "location":
-            lines.append(f"Location: {_location_text(value)}")
+            lines.append(f"Location: {one_line(_location_text(value))}")
         elif param in _COUNTRY_MAP:
             phone_param = _COUNTRY_MAP[param][0]
-            lines.append(f"{_LABEL_BY_PARAM[phone_param]} country: {value}")
+            lines.append(f"{_LABEL_BY_PARAM[phone_param]} country: {one_line(value)}")
         elif param in ("work_phone", "personal_phone") and value:
             digits = re.sub(r"\D", "", value)
             lines.append(f"{_LABEL_BY_PARAM[param]}: {digits}")
         elif param == "department":
             lines.append(
-                f"Department: {value} (created for the whole workspace if it "
-                "doesn't exist yet)"
+                f"Department: {one_line(value)} (created for the whole workspace "
+                "if it doesn't exist yet)"
             )
         else:
-            lines.append(f"{_LABEL_BY_PARAM[param]}: {value or '(cleared)'}")
+            lines.append(f"{_LABEL_BY_PARAM[param]}: {one_line(value) or '(cleared)'}")
     return "\n".join(lines)
 
 
@@ -828,7 +832,7 @@ async def update_my_profile(
         ctx,
         tool=_TOOL,
         confirm_args=confirm_args,
-        summary=_confirm_summary(confirm_args),
+        summary=_confirm_summary,
     )
 
     if result.status is ClaimStatus.DECLINED:

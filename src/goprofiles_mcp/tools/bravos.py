@@ -19,7 +19,7 @@ from goprofiles_mcp.client import (
     http_client,
     raise_for_status,
 )
-from goprofiles_mcp.confirmations import ClaimStatus, claim, stage
+from goprofiles_mcp.confirmations import ClaimStatus, claim, one_line, stage
 
 _TOOL = "create_bravo"
 
@@ -223,6 +223,28 @@ def _send_at_line(epoch: int) -> str:
     when = datetime.fromtimestamp(epoch, tz=_DEFAULT_TZ)
     stamp = when.strftime("%a %d %b %Y, %H:%M %Z (UTC%z)")
     return f"{stamp} — {_relative(epoch - datetime.now(UTC).timestamp())}"
+
+
+def _confirm_summary(staged: dict[str, Any]) -> str:
+    """The approval prompt, from the values staged by preview_bravo.
+
+    Points and send time come first so no free text can sit above them.
+    """
+    when = staged["send_at"]
+    return (
+        ("Schedule this Bravo?" if when else "Send this Bravo?") + "\n\n"
+        f"Points: {_points_line(staged['points'])}\n"
+        f"Sends: {_send_at_line(when)}\n"
+        + (
+            "Cannot be cancelled or rescheduled from this chat once "
+            "scheduled (editable later in GoProfiles).\n"
+            if when
+            else ""
+        )
+        + f"To: {one_line(staged['recipient_name'])}\n"
+        f"Badge: {one_line(staged['badge_name'])}\n"
+        f"\n{staged['comment'].strip()}"
+    )
 
 
 def _sent_line(ts: int | None) -> str:
@@ -1000,20 +1022,7 @@ async def create_bravo(
             "points": awarded,
             "send_at": when,
         },
-        summary=(
-            ("Schedule this Bravo?" if when else "Send this Bravo?") + "\n\n"
-            f"To: {recipient_name}\n"
-            f"Badge: {badge_name}\n"
-            f"Points: {_points_line(awarded)}\n"
-            f"Sends: {_send_at_line(when)}\n"
-            + (
-                "Cannot be cancelled or rescheduled from this chat once "
-                "scheduled (editable later in GoProfiles).\n"
-                if when
-                else ""
-            )
-            + f"\n{comment.strip()}"
-        ),
+        summary=_confirm_summary,
     )
 
     if result.status is ClaimStatus.DECLINED:
