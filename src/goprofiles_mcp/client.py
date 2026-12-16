@@ -1,4 +1,5 @@
 import os
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -93,6 +94,16 @@ def format_timestamp(ts: int | None) -> str:
     if ts is None:
         return "Unknown"
     return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def single_line(value: str) -> str:
+    """Flatten text to one line: control characters (Unicode Cc, which includes
+    CR/LF/NEL) and line/paragraph separators become spaces. Profile fields that
+    end up in text another person reads must not be able to start a line of
+    their own inside a template."""
+    return "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in value
+    ).strip()
 
 
 def get_authorization_header(ctx: Context) -> str:
