@@ -36,10 +36,13 @@ Known limits, both deliberate:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import threading
 import time
+import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -64,7 +67,8 @@ class ClaimStatus(Enum):
 @dataclass
 class PendingWrite:
     payload: dict[str, Any]  # what to execute
-    confirm_args: dict[str, Any]  # what the caller must resubmit
+    confirm_args: dict[str, Any]  # what the caller must resubmit, normalized
+    staged_args: dict[str, Any]  # confirm_args as staged, for the approval text
     expires_at: float
 
 
@@ -72,6 +76,7 @@ class PendingWrite:
 class ClaimResult:
     status: ClaimStatus
     payload: dict[str, Any] | None = None
+    staged_args: dict[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -100,6 +105,52 @@ def _normalize(value: Any) -> Any:
     if isinstance(value, list):
         return [_normalize(v) for v in value]
     return value
+
+
+# Render as nothing (or as blank space) in an approval dialog, so a run of them
+# could push the terms being approved out of view just like a run of newlines.
+_BLANK_CHARS = frozenset("\u115f\u1160\u180e\u2800\u3164\uffa0")
+
+
+def _is_blank_char(char: str) -> bool:
+    return (
+        char.isspace()
+        or char in _BLANK_CHARS
+        or unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
+    )
+
+
+def one_line(value: Any) -> str:
+    """A value for one line of an approval prompt: line breaks, control and
+    invisible characters collapse to single spaces, so the value can never
+    reflow the lines that follow it."""
+    out: list[str] = []
+    for char in str(value):
+        if not _is_blank_char(char):
+            out.append(char)
+        elif out and out[-1] != " ":
+            out.append(" ")
+    return "".join(out).strip()
+
+
+def _approval_text(summary: str) -> str:
+    """Collapse every blank run in an approval prompt to one paragraph break.
+
+    The prompt is the human gate on the write; a run of blank lines (or of
+    characters that render as nothing) would push the terms below it out of
+    the visible dialog while still being "approved".
+    """
+    lines: list[str] = []
+    for raw in summary.splitlines():
+        line = one_line(raw)
+        if not line:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        lines.append(line)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
 
 
 def _purge_expired_unlocked(now: float) -> None:
@@ -169,6 +220,7 @@ def stage(
         _pending[_owner_key(ctx, tool)] = PendingWrite(
             payload=payload,
             confirm_args=_normalize(confirm_args),
+            staged_args=copy.deepcopy(confirm_args),
             expires_at=now + ttl_seconds,
         )
 
@@ -192,7 +244,9 @@ def _validate_unlocked(
         return ClaimResult(ClaimStatus.EXPIRED)
     if _normalize(confirm_args) != pending.confirm_args:
         return ClaimResult(ClaimStatus.DRIFTED)
-    return ClaimResult(ClaimStatus.OK, payload=pending.payload)
+    return ClaimResult(
+        ClaimStatus.OK, payload=pending.payload, staged_args=pending.staged_args
+    )
 
 
 async def claim(
@@ -200,12 +254,16 @@ async def claim(
     *,
     tool: str,
     confirm_args: dict[str, Any],
-    summary: str,
+    summary: Callable[[dict[str, Any]], str],
 ) -> ClaimResult:
     """Find this caller's pending write, confirm it, and consume it — in order.
 
     Returns the staged ``payload``, which is what the caller should act on. The
-    resubmitted ``confirm_args`` are only ever compared, never executed.
+    resubmitted ``confirm_args`` are only ever compared, never executed — and
+    never shown: ``summary`` builds the approval prompt from the confirm_args as
+    they were *staged*. The comparison forgives whitespace, so text taken from
+    the confirming call could carry a run of line breaks that hides the terms
+    being approved while still matching.
 
     The entry is consumed **only** on a fully approved claim. Drifted args, a
     declined confirmation, or a crash mid-flight all leave it usable so a
@@ -220,7 +278,8 @@ async def claim(
     if not result.ok:
         return result
 
-    if not await user_confirms(ctx, summary=summary):
+    approval = _approval_text(summary(result.staged_args or {}))
+    if not await user_confirms(ctx, summary=approval):
         return ClaimResult(ClaimStatus.DECLINED)
 
     # Re-validate under the lock before consuming: the elicitation above is an
